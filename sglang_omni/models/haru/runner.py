@@ -30,6 +30,7 @@ from sglang_omni.model_runner.prefill_inputs import (
     attach_omni_prefill_inputs,
 )
 from sglang_omni.models.haru.config import HaruSampling
+from sglang_omni.models.haru.sample_graph import HaruSampleCudaGraphRunner
 from sglang_omni.models.haru.sglang_model import HaruSGLangModel
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
@@ -77,6 +78,27 @@ class HaruRequestData(SGLangARRequestData):
 
 class HaruModelRunner(ModelRunner):
     model: HaruSGLangModel
+    sample_graph_runner: HaruSampleCudaGraphRunner | None = None
+
+    def __init__(
+        self,
+        model_worker,
+        output_processor,
+        *,
+        max_sessions: int = 1,
+        enable_sample_cuda_graph: bool = False,
+    ) -> None:
+        super().__init__(model_worker, output_processor)
+        self.sample_graph_runner = None
+        if enable_sample_cuda_graph:
+            runner = HaruSampleCudaGraphRunner(self.model, max_sessions=max_sessions)
+            runner.capture()
+            if runner.is_captured:
+                self.sample_graph_runner = runner
+            else:
+                pass
+        else:
+            pass
 
     def requested_capture_hidden_mode_prefill(
         self, schedule_batch: ScheduleBatch, requests: list[SchedulerRequest]
@@ -188,6 +210,53 @@ class HaruModelRunner(ModelRunner):
         stream_ids = [config.pad_token_id, config.eop_token_id]
         banned_token_ids = sorted(set(stream_ids) | ({config.eos_token_id} - {None}))
         states = [request.data.state for request in requests]
+        sample_graph_runner = self.sample_graph_runner
+        if sample_graph_runner is not None and sample_graph_runner.can_use_graph(
+            states, logits_rows=logits_rows, hidden_rows=hidden_rows
+        ):
+            batched_tokens, latents, tokens_host = sample_graph_runner.run(
+                logits_rows, hidden_rows, states
+            )
+            audio = torch.cat(
+                [
+                    state.codec.decode(latent[None, None])
+                    for state, latent in zip(states, latents, strict=True)
+                ]
+            )
+            pcm_rows = (
+                (audio.float().clamp(-1.0, 1.0) * (PCM16_SCALE - 1))
+                .round()
+                .to(torch.int16)
+                .cpu()
+                .numpy()
+                .astype("<i2", copy=False)
+            )
+            # pcm_rows.cpu() already synchronized the device stream, so tokens_host is ready.
+            token_ids = tokens_host.tolist()
+            for index, (request, state, token_id, pcm) in enumerate(
+                zip(requests, states, token_ids, pcm_rows, strict=True)
+            ):
+                state.previous_token = batched_tokens[index : index + 1]
+                state.previous_latent = latents[index : index + 1]
+                if state.dry_state is not None:
+                    state.dry_state.update(token_id)
+                else:
+                    pass
+                request.data.frame = TimedChunk(
+                    modality="audio",
+                    t_start_ms=state.frame_index * frame_duration_ms,
+                    duration_ms=frame_duration_ms,
+                    seq=state.frame_index,
+                    payload={
+                        "text": state.detokenizer.push(token_id),
+                        "pcm": pcm.tobytes(),
+                    },
+                )
+                state.frame_index += 1
+            result.next_token_ids = batched_tokens
+            return
+        else:
+            pass
         logits_rows = logits_rows.float()
         tokens = []
         noise = []

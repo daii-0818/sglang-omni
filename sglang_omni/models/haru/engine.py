@@ -54,12 +54,15 @@ class HaruEngineBuilder(TtsEngineBuilder[SGLangARRequestData]):
         *,
         max_sessions: int,
         codec_backend: Literal["torch", "triton", "auto"],
+        enable_sample_cuda_graph: bool = True,
         tp_rank: int = 0,
         tp_size: int = 1,
         nccl_port: int | None = None,
     ) -> None:
         self.max_sessions: int = max_sessions
         self.codec_backend: Literal["torch", "triton", "auto"] = codec_backend
+        self.enable_sample_cuda_graph: bool = enable_sample_cuda_graph
+        self.capture_sample_graph: bool = False
         self.tp_rank: int = tp_rank
         self.tp_size: int = tp_size
         self.nccl_port: int | None = nccl_port
@@ -188,6 +191,10 @@ class HaruEngineBuilder(TtsEngineBuilder[SGLangARRequestData]):
         assert isinstance(
             model_worker.model_runner.req_to_token_pool, HybridReqToTokenPool
         )
+        self.capture_sample_graph = (
+            self.enable_sample_cuda_graph
+            and not resolved_view(server_args).disable_cuda_graph
+        )
 
     def make_adapters(self, model: nn.Module) -> tuple[None, None]:
         return None, None
@@ -197,7 +204,12 @@ class HaruEngineBuilder(TtsEngineBuilder[SGLangARRequestData]):
         model_worker: ModelWorker,
         output_proc: SGLangOutputProcessor,
     ) -> HaruModelRunner:
-        self.runner = HaruModelRunner(model_worker, output_proc)
+        self.runner = HaruModelRunner(
+            model_worker,
+            output_proc,
+            max_sessions=self.max_sessions,
+            enable_sample_cuda_graph=self.capture_sample_graph,
+        )
         return self.runner
 
     def extra_scheduler_kwargs(self) -> dict[str, HaruSessionAdapter]:
@@ -225,12 +237,14 @@ def create_executor(
     dtype: str = "bfloat16",
     max_sessions: int = 1,
     codec_backend: Literal["torch", "triton", "auto"] = "auto",
+    enable_sample_cuda_graph: bool = True,
     server_args_overrides: Mapping[str, object] | None = None,
     total_gpu_memory_fraction: float | None = None,
 ) -> OmniScheduler[SGLangARRequestData]:
     builder = HaruEngineBuilder(
         max_sessions=max_sessions,
         codec_backend=codec_backend,
+        enable_sample_cuda_graph=enable_sample_cuda_graph,
         tp_rank=tp_rank,
         tp_size=tp_size,
         nccl_port=nccl_port,
