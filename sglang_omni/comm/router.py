@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Locality classification and relay ownership for Omni communication."""
+
 from __future__ import annotations
 
 import logging
@@ -219,9 +220,16 @@ class CommRouter:
             kind = self.physical_outbound(target)
         return self.note_transport("outbound", target, kind)
 
+    def remote_transport(self) -> TransportKind:
+        configured = self.comm_config.get("remote_transport")
+        if configured == TransportKind.NIXL.value:
+            return TransportKind.NIXL
+        else:
+            return TransportKind.MOONCAKE
+
     def physical_outbound(self, target: str) -> TransportKind:
         if target in self.remote_stage_names:
-            return TransportKind.MOONCAKE
+            return self.remote_transport()
         else:
             pass
         if self.self_is_gpu and target in self.gpu_stage_names:
@@ -239,7 +247,7 @@ class CommRouter:
         else:
             pass
         if target in self.remote_stage_names:
-            kind = TransportKind.MOONCAKE
+            kind = self.remote_transport()
         elif data.device.type != current_platform.device_type:
             kind = TransportKind.SHM
         elif self.self_is_gpu and target in self.gpu_stage_names:
@@ -253,7 +261,7 @@ class CommRouter:
 
     def inbound(self, from_stage: str) -> TransportKind:
         if from_stage in self.remote_stage_names:
-            kind = TransportKind.MOONCAKE
+            kind = self.remote_transport()
         elif self.self_is_gpu and from_stage in self.gpu_stage_names:
             kind = current_platform.get_intra_node_transport()
         else:
@@ -300,7 +308,7 @@ class CommRouter:
 
     def outbound_payload(self, target: str, payload: object) -> TransportKind:
         if target in self.remote_stage_names:
-            kind = TransportKind.MOONCAKE
+            kind = self.remote_transport()
         else:
             devices = tensor_devices(getattr(payload, "data", payload))
             if not devices or devices == {"cpu"}:
@@ -391,6 +399,25 @@ class CommRouter:
                 device_name=(
                     cfg["mooncake_device_name"] if "mooncake_device_name" in cfg else ""
                 ),
+            )
+        else:
+            pass
+        if kind is TransportKind.NIXL:
+            if self.gpu_id is not None and not current_platform.is_cuda_alike():
+                raise NotImplementedError(
+                    f"cross-node transfer from {self.stage_name!r} needs a nixl "
+                    f"relay, which is built on a literal cuda device; "
+                    f"{current_platform.device_type} is not supported yet"
+                )
+            else:
+                pass
+            device = f"cuda:{self.gpu_id}" if self.gpu_id is not None else "cpu"
+            return create_relay(
+                "nixl",
+                engine_id=engine_id,
+                device=device,
+                slot_size_mb=slot_size_mb,
+                credits=credits,
             )
         else:
             pass

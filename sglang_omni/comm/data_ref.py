@@ -18,6 +18,7 @@ class TransportKind(str, Enum):
     CUDA_IPC = "cuda_ipc"
     SHM = "shm"
     MOONCAKE = "mooncake"
+    NIXL = "nixl"
 
 
 class DataKind(str, Enum):

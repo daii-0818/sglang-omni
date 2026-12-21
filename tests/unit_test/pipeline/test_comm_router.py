@@ -316,3 +316,51 @@ def test_a_non_cuda_platform_never_runs_the_cuda_peer_probe(monkeypatch) -> None
 
     assert router.outbound("vocoder") is TransportKind.SHM
     assert router.inbound("vocoder") is TransportKind.SHM
+
+
+def test_comm_router_uses_nixl_for_remote_edges_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relay_kwargs: dict[str, object] = {}
+    built_relay = object()
+
+    def record_relay(kind: str, **kwargs: object) -> object:
+        relay_kwargs.update(kwargs, kind=kind)
+        return built_relay
+
+    monkeypatch.setattr(router_module, "create_relay", record_relay)
+    router = CommRouter(
+        stage_name="prefill",
+        gpu_id=0,
+        same_process_targets=set(),
+        gpu_stage_names={"local_decode"},
+        remote_stage_names={"remote_decode"},
+        comm_config={"remote_transport": "nixl"},
+    )
+
+    assert router.outbound("local_decode") is TransportKind.CUDA_IPC
+    assert router.outbound("remote_decode") is TransportKind.NIXL
+    assert router.inbound("remote_decode") is TransportKind.NIXL
+    assert router.outbound_stream("remote_decode", torch.empty(1)) is TransportKind.NIXL
+    assert router.outbound_payload("remote_decode", {"x": torch.empty(1)}) is (
+        TransportKind.NIXL
+    )
+    assert router.relay(TransportKind.NIXL) is built_relay
+    assert relay_kwargs["kind"] == "nixl"
+    assert relay_kwargs["device"] == "cuda:0"
+
+
+def test_a_nixl_relay_is_refused_on_a_non_cuda_accelerator(monkeypatch) -> None:
+    pin_non_cuda_platform(monkeypatch)
+    router = CommRouter(
+        stage_name="thinker",
+        gpu_id=0,
+        same_process_targets=set(),
+        gpu_stage_names={"decode"},
+        remote_stage_names={"remote_decode"},
+        comm_config={"remote_transport": "nixl"},
+    )
+
+    assert router.outbound("remote_decode") is TransportKind.NIXL
+    with pytest.raises(NotImplementedError, match="not supported yet"):
+        router.relay(TransportKind.NIXL)

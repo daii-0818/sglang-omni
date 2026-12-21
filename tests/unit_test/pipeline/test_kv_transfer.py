@@ -325,7 +325,7 @@ def test_kv_transfer_requires_cuda_ipc_topology() -> None:
         source.register_kv_pool(make_pool("source_pool"))
         lease = Mock()
 
-        with pytest.raises(NotImplementedError, match="only cuda_ipc"):
+        with pytest.raises(NotImplementedError, match="only cuda_ipc and nixl"):
             await source.send_kv_pages(
                 request_id="request",
                 source_pool_id="source_pool",
@@ -874,7 +874,7 @@ def test_kv_transfer_traces_a_transport_rejection_as_a_failure(
                 )
             )
             source.register_kv_pool(make_pool("source_pool"))
-            with pytest.raises(NotImplementedError, match="only cuda_ipc"):
+            with pytest.raises(NotImplementedError, match="only cuda_ipc and nixl"):
                 await source.send_kv_pages(
                     request_id="request",
                     source_pool_id="source_pool",
@@ -889,7 +889,7 @@ def test_kv_transfer_traces_a_transport_rejection_as_a_failure(
     assert kv_events(events) == ["comm_kv_send_start", "comm_kv_transfer_failed"]
     failed = first(events, "comm_kv_transfer_failed")
     assert failed["error"] == "NotImplementedError"
-    assert "only cuda_ipc" in failed["detail"]
+    assert "only cuda_ipc and nixl" in failed["detail"]
 
 
 def test_kv_transfer_traces_a_receiver_rejection_on_both_sides(
@@ -1021,3 +1021,252 @@ def test_kv_transfer_emits_nothing_when_the_env_gate_is_unset(
         asyncio.run(run())
 
     assert events == []
+
+
+class FailingCopyPagedRelay(PagedRelay):
+    async def get_kv_pages(
+        self,
+        metadata: dict[str, Any],
+        *,
+        destination_pool_id: str,
+        source_page_indices: tuple[int, ...],
+        destination_page_indices: tuple[int, ...],
+        request_id: str,
+        transfer_id: str | None = None,
+    ) -> FakeOp:
+        del (
+            metadata,
+            destination_pool_id,
+            source_page_indices,
+            destination_page_indices,
+            request_id,
+            transfer_id,
+        )
+        raise RuntimeError("rdma read failed")
+
+
+class GatedOp(FakeOp):
+    def __init__(
+        self,
+        request_id: str,
+        started: asyncio.Event,
+        release: asyncio.Event,
+    ) -> None:
+        super().__init__({"transfer_info": {"size": 0}, "key": f"{request_id}:get"})
+        self.started = started
+        self.release = release
+
+    async def wait_for_completion(self, timeout: float = 30.0) -> None:
+        del timeout
+        self.started.set()
+        await self.release.wait()
+
+
+class GatedPagedRelay(PagedRelay):
+    def __init__(self) -> None:
+        super().__init__()
+        self.copy_started = asyncio.Event()
+        self.release_copy = asyncio.Event()
+
+    async def get_kv_pages(
+        self,
+        metadata: dict[str, Any],
+        *,
+        destination_pool_id: str,
+        source_page_indices: tuple[int, ...],
+        destination_page_indices: tuple[int, ...],
+        request_id: str,
+        transfer_id: str | None = None,
+    ) -> FakeOp:
+        del (
+            metadata,
+            destination_pool_id,
+            source_page_indices,
+            destination_page_indices,
+            transfer_id,
+        )
+        return GatedOp(request_id, self.copy_started, self.release_copy)
+
+
+def test_pd_kv_transfer_copy_error_aborts_decode_and_releases_prefill_lease() -> None:
+    async def run() -> None:
+        relay = FailingCopyPagedRelay()
+        _, prefill, decode = await start_pair(relay=relay)
+        try:
+            prefill.register_kv_pool(make_pool("prefill_pool"))
+            decode.register_kv_pool(make_pool("decode_pool"))
+            receiver = Receiver((0, 1))
+            decode.register_kv_receiver("decode_pool", receiver)
+            lease = Mock()
+
+            with pytest.raises(KVTransferRejected, match="rdma read failed"):
+                await prefill.send_kv_pages(
+                    request_id="req-copy-err",
+                    transfer_id="xfer-copy-err",
+                    source_pool_id="prefill_pool",
+                    source_page_indices=(0, 1),
+                    target_pool_id="decode_pool",
+                    to_stage="destination",
+                    lease=lease,
+                )
+
+            assert receiver.committed == []
+            assert receiver.aborted == ["req-copy-err"]
+            lease.release.assert_called_once_with()
+            assert not prefill.retained_pending_kv_transfers
+        finally:
+            await prefill.close()
+            await decode.close()
+
+    asyncio.run(run())
+
+
+def test_pd_kv_transfer_abort_mid_copy_retains_lease_until_terminal_ack() -> None:
+    async def run() -> None:
+        relay = GatedPagedRelay()
+        _, prefill, decode = await start_pair(relay=relay)
+        try:
+            prefill.register_kv_pool(make_pool("prefill_pool"))
+            decode.register_kv_pool(make_pool("decode_pool"))
+            receiver = Receiver((2,))
+            decode.register_kv_receiver("decode_pool", receiver)
+            lease = Mock()
+
+            send_task = asyncio.create_task(
+                prefill.send_kv_pages(
+                    request_id="req-mid-abort",
+                    transfer_id="xfer-mid-abort",
+                    source_pool_id="prefill_pool",
+                    source_page_indices=(1,),
+                    target_pool_id="decode_pool",
+                    to_stage="destination",
+                    lease=lease,
+                )
+            )
+            await asyncio.wait_for(relay.copy_started.wait(), timeout=5.0)
+
+            # Abort arrives on both Prefill and Decode while RDMA/IPC read is in-flight.
+            prefill.cleanup("req-mid-abort")
+            decode.cleanup("req-mid-abort")
+            await asyncio.sleep(0.02)
+            # Source lease stays pinned until the receiver finishes and sends terminal ACK.
+            lease.release.assert_not_called()
+
+            relay.release_copy.set()
+            with pytest.raises(KVTransferCancelled):
+                await asyncio.wait_for(send_task, timeout=5.0)
+
+            assert receiver.committed == []
+            assert receiver.aborted == ["req-mid-abort"]
+            lease.release.assert_called_once_with()
+            assert not prefill.retained_pending_kv_transfers
+        finally:
+            await prefill.close()
+            await decode.close()
+
+    asyncio.run(run())
+
+
+def test_pd_stage_decode_close_mid_copy_aborts_receiver_and_keeps_prefill_alive() -> (
+    None
+):
+    async def run() -> None:
+        relay = BlockingPagedRelay()
+        _, prefill_comm, decode_comm = await start_pair(relay=relay)
+        prefill_stage = make_stage(name="source")
+        prefill_stage.comm = prefill_comm
+        prefill_stage.running = True
+        prefill_stage.active_requests.update({"req-stop", "req-healthy"})
+        prefill_comm.ack_timeout_s = 0.2
+        prefill_comm.register_kv_pool(make_pool("prefill_pool"))
+        decode_comm.register_kv_pool(make_pool("decode_pool"))
+        receiver = Receiver((0,))
+        decode_comm.register_kv_receiver("decode_pool", receiver)
+        lease = Mock()
+        transfer = KVPageTransfer(
+            request_id="req-stop",
+            transfer_id="xfer-stop",
+            source_pool_id="prefill_pool",
+            target_pool_id="decode_pool",
+            source_page_indices=(1,),
+            to_stage="destination",
+            lease=lease,
+        )
+        task = asyncio.create_task(prefill_stage.send_kv_transfer(transfer))
+        try:
+            assert await asyncio.wait_for(relay.copy_started.get(), 5.0) == "req-stop"
+            await decode_comm.close()
+            assert receiver.aborted == ["req-stop"]
+            assert receiver.committed == []
+
+            # Wait for prefill transfer timeout/rejection handling.
+            await asyncio.wait_for(task, timeout=5.0)
+            assert prefill_stage.running
+            assert "req-healthy" in prefill_stage.active_requests
+        finally:
+            await decode_comm.close()
+            await prefill_comm.close()
+
+    asyncio.run(run())
+
+
+def test_pd_kv_transfer_supports_nixl_remote_transport_lifecycle() -> None:
+    async def run() -> None:
+        relay = PagedRelay()
+        endpoints = kv_endpoints(1)
+        prefill = CommEngine(
+            CommRouter(
+                stage_name="source",
+                gpu_id=0,
+                same_process_targets=set(),
+                gpu_stage_names=set(),
+                remote_stage_names={"destination"},
+                comm_config={"remote_transport": "nixl"},
+                injected_relay=relay,
+            ),
+            rank_endpoints=endpoints,
+            tp_rank=0,
+            tp_size=1,
+        )
+        decode = CommEngine(
+            CommRouter(
+                stage_name="destination",
+                gpu_id=0,
+                same_process_targets=set(),
+                gpu_stage_names=set(),
+                remote_stage_names={"source"},
+                comm_config={"remote_transport": "nixl"},
+                injected_relay=relay,
+            ),
+            rank_endpoints=endpoints,
+            tp_rank=0,
+            tp_size=1,
+        )
+        await prefill.start()
+        await decode.start()
+        try:
+            prefill.register_kv_pool(make_pool("source_pool"))
+            decode.register_kv_pool(make_pool("destination_pool"))
+            receiver = Receiver((0, 2))
+            decode.register_kv_receiver("destination_pool", receiver)
+            lease = Mock()
+
+            data_ref = await prefill.send_kv_pages(
+                request_id="req-nixl-stage",
+                transfer_id="xfer-nixl-stage",
+                source_pool_id="source_pool",
+                source_page_indices=(1, 3),
+                target_pool_id="destination_pool",
+                to_stage="destination",
+                lease=lease,
+            )
+
+            assert data_ref.transport.value == "nixl"
+            assert receiver.committed == ["req-nixl-stage"]
+            assert receiver.aborted == []
+            lease.release.assert_called_once_with()
+        finally:
+            await prefill.close()
+            await decode.close()
+
+    asyncio.run(run())
