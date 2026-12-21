@@ -14,7 +14,7 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 from sglang_omni.models.dots_tts.codec_state_arena import CodecStateArena
 from sglang_omni.models.dots_tts.incremental_codec import DotsIncrementalDecoder
 from sglang_omni.platforms import current_platform
-from sglang_omni.platforms.device_graph import ReplayableGraph
+from sglang_omni.platforms.device_graph import ReplayableGraph, batch_capture
 
 logger = logging.getLogger(__name__)
 
@@ -110,10 +110,16 @@ class IncrementalCodecRunner:
         ):
             start = time.perf_counter()
             before = device_module.mem_get_info(device)[0]
-            stream = device_module.Stream(device=device)
-            stream.wait_stream(device_module.current_stream(device))
-            pool = graph_backend.graph_pool_handle()
-            with freeze_gc(enable_cudagraph_gc=False), device_module.stream(stream):
+            with (
+                freeze_gc(enable_cudagraph_gc=False),
+                batch_capture(
+                    graph_backend,
+                    device=device,
+                    thread_local_errors=True,
+                    freeze_gc=False,
+                ) as capture_batch,
+            ):
+                flushed_allocator = False
                 for batch, width, cold in self.capture_shapes(max_batch_size):
                     frames = weight.new_zeros(batch, self.decoder.channels, width)
                     if cold:
@@ -128,14 +134,17 @@ class IncrementalCodecRunner:
                         graphs = self.warm_graphs
                     for _ in range(2):
                         decode(frames, state)
-                    with graph_backend.capture(
-                        pool=pool, stream=stream, thread_local_errors=True
-                    ) as graph:
+                    if not flushed_allocator and not capture_batch.reclaim_memory:
+                        capture_batch.flush_allocator()
+                        flushed_allocator = True
+                    else:
+                        pass
+                    with capture_batch.capture() as graph:
                         audio, updated = decode(frames, state)
                     graphs[batch, width] = DecoderGraph(
                         graph, frames, state, audio, updated
                     )
-            stream.synchronize()
+            device_module.synchronize(device)
             after = device_module.mem_get_info(device)[0]
             logger.info(
                 f"dots.tts incremental AudioVAE captured cold={sorted(self.cold_graphs)} warm={sorted(self.warm_graphs)} "

@@ -12,6 +12,9 @@ import torch
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 from sglang.srt.utils import get_available_gpu_memory
 
+from sglang_omni.platforms import current_platform
+from sglang_omni.platforms.device_graph import ReplayableGraph, batch_capture
+
 logger = logging.getLogger(__name__)
 HIT_RATE_LOG_EVERY = 1024
 
@@ -24,7 +27,7 @@ StepForward = Callable[
 
 
 class CapturedStepGraph(NamedTuple):
-    graph: torch.cuda.CUDAGraph
+    graph: ReplayableGraph
     packed: torch.Tensor
     hidden_h: torch.Tensor
     hidden_c: torch.Tensor
@@ -67,6 +70,13 @@ class DotsVocoderGraphRunner:
             raise RuntimeError("dots.tts vocoder CUDA graphs require a CUDA device")
         else:
             pass
+        backend = current_platform.get_device_graph_backend(self.device)
+        if backend is None:
+            raise RuntimeError(
+                f"no device graph backend available for device {self.device}"
+            )
+        else:
+            pass
         # note (lennox): capture largest first so smaller graphs reuse freed blocks.
         ordered = sorted(
             {(int(b), int(t)) for b, t in keys} - set(self.graphs), reverse=True
@@ -79,27 +89,28 @@ class DotsVocoderGraphRunner:
             )
             # note (ratish): a collection during capture can free what a reference cycle
             # holds, a dead pool's graphs among them, and invalidate the graph.
-            with freeze_gc(enable_cudagraph_gc=False):
-                current_stream = torch.cuda.current_stream(self.device)
-                capture_stream = torch.cuda.Stream(device=self.device)
-                capture_stream.wait_stream(current_stream)
-                graph_pool = torch.cuda.graph_pool_handle()
+            with (
+                freeze_gc(enable_cudagraph_gc=False),
+                batch_capture(
+                    backend,
+                    device=self.device,
+                    thread_local_errors=True,
+                    freeze_gc=False,
+                ) as capture_batch,
+            ):
+                flushed_allocator = False
                 for key in ordered:
                     inputs = self.new_inputs(*key)
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.stream(capture_stream):
-                        for _ in range(self.warmup_iters):
-                            self.forward(*inputs)
-                    capture_stream.synchronize()
-                    with torch.cuda.graph(
-                        graph,
-                        pool=graph_pool,
-                        stream=capture_stream,
-                        capture_error_mode="thread_local",
-                    ):
+                    for _ in range(self.warmup_iters):
+                        self.forward(*inputs)
+                    if not flushed_allocator and not capture_batch.reclaim_memory:
+                        capture_batch.flush_allocator()
+                        flushed_allocator = True
+                    else:
+                        pass
+                    with capture_batch.capture() as graph:
                         outputs = self.forward(*inputs)
                     self.graphs[key] = CapturedStepGraph(graph, *inputs, outputs)
-                current_stream.wait_stream(capture_stream)
                 torch.cuda.synchronize(self.device)
             available_memory_after_gib = get_available_gpu_memory(
                 self.device.type, device_index

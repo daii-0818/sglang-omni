@@ -16,6 +16,13 @@ from sglang_omni.models.firered_tts3.redae_decoder import (
     RedAEDecoderState,
     build_initialized_cache,
 )
+from sglang_omni.platforms import current_platform
+from sglang_omni.platforms.device_graph import (
+    DeviceGraphBatchCapture,
+    DeviceGraphPool,
+    ReplayableGraph,
+    batch_capture,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +45,7 @@ class BucketBuffers:
 
 @dataclass(kw_only=True)
 class VocoderGraphEntry:
-    graph: torch.cuda.CUDAGraph
+    graph: ReplayableGraph
     latents: torch.Tensor
     positions: torch.Tensor
     causal_mask: torch.Tensor
@@ -79,7 +86,7 @@ class RedAEVocoderGraphRunner:
         self.graphs: dict[tuple[int, int], VocoderGraphEntry] = {}
         self.buckets: dict[int, BucketBuffers] = {}
         self.failed_keys: set[tuple[int, int]] = set()
-        self.graph_pool: tuple[int, int] | None = None
+        self.graph_pool: DeviceGraphPool | None = None
         # note (kermit): Dedicated capture streams keep cuBLAS workspaces separate across graph families.
         self.capture_stream: torch.cuda.Stream | None = None
         self.counters: dict[str, int] = {
@@ -102,21 +109,49 @@ class RedAEVocoderGraphRunner:
             return
         else:
             pass
-        for batch_size in sorted(self.batch_buckets, reverse=True):
-            for latent_frame_count in sorted(self.latent_frame_buckets, reverse=True):
-                graph_key = (latent_frame_count, batch_size)
-                if graph_key in self.graphs or graph_key in self.failed_keys:
-                    continue
-                else:
-                    pass
-                entry = self.capture(latent_frame_count, batch_size)
-                if entry is None:
-                    self.failed_keys.add(graph_key)
-                    continue
-                else:
-                    pass
-                self.graphs[graph_key] = entry
-                self.counters["captures"] += 1
+        backend = current_platform.get_device_graph_backend(self.device)
+        if backend is None:
+            self.enabled = False
+            return
+        else:
+            pass
+        if self.capture_stream is None:
+            self.capture_stream = torch.cuda.Stream(device=self.device)
+        else:
+            pass
+        with batch_capture(
+            backend,
+            device=self.device,
+            pool=self.graph_pool,
+            stream=self.capture_stream,
+            thread_local_errors=True,
+            freeze_gc=True,
+        ) as capture_batch:
+            self.graph_pool = capture_batch.pool
+            flushed_allocator = False
+            for batch_size in sorted(self.batch_buckets, reverse=True):
+                for latent_frame_count in sorted(
+                    self.latent_frame_buckets, reverse=True
+                ):
+                    graph_key = (latent_frame_count, batch_size)
+                    if graph_key in self.graphs or graph_key in self.failed_keys:
+                        continue
+                    else:
+                        pass
+                    entry = self.capture(
+                        latent_frame_count,
+                        batch_size,
+                        capture_batch=capture_batch,
+                        flush_allocator=not flushed_allocator,
+                    )
+                    if entry is None:
+                        self.failed_keys.add(graph_key)
+                        continue
+                    else:
+                        pass
+                    flushed_allocator = True
+                    self.graphs[graph_key] = entry
+                    self.counters["captures"] += 1
         if not self.graphs:
             self.enabled = False
             logger.warning(
@@ -173,7 +208,12 @@ class RedAEVocoderGraphRunner:
         return buffers
 
     def capture(
-        self, latent_frame_count: int, batch_size: int
+        self,
+        latent_frame_count: int,
+        batch_size: int,
+        *,
+        capture_batch: DeviceGraphBatchCapture | None = None,
+        flush_allocator: bool = True,
     ) -> VocoderGraphEntry | None:
         """Capture one latent-frame width and batch bucket."""
         decoder = self.decoder
@@ -242,28 +282,48 @@ class RedAEVocoderGraphRunner:
 
         try:
             with torch.no_grad():
-                for _ in range(WARMUP_ITERATIONS):
-                    body()
-                torch.cuda.synchronize()
-                for index, layer in enumerate(graph_cache.layers):
-                    layer.keys = buffers.input_key_values[2 * index]
-                    layer.values = buffers.input_key_values[2 * index + 1]
-                if self.graph_pool is None:
-                    self.graph_pool = torch.cuda.graph_pool_handle()
+                if capture_batch is not None:
+                    for _ in range(WARMUP_ITERATIONS):
+                        body()
+                    for index, layer in enumerate(graph_cache.layers):
+                        layer.keys = buffers.input_key_values[2 * index]
+                        layer.values = buffers.input_key_values[2 * index + 1]
+                    if flush_allocator and not capture_batch.reclaim_memory:
+                        capture_batch.flush_allocator()
+                    else:
+                        pass
+                    with capture_batch.capture() as graph:
+                        body()
                 else:
-                    pass
-                if self.capture_stream is None:
-                    self.capture_stream = torch.cuda.Stream(device=self.device)
-                else:
-                    pass
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(
-                    graph,
-                    pool=self.graph_pool,
-                    stream=self.capture_stream,
-                    capture_error_mode="thread_local",
-                ):
-                    body()
+                    backend = current_platform.get_device_graph_backend(self.device)
+                    if backend is None:
+                        return None
+                    else:
+                        pass
+                    if self.capture_stream is None:
+                        self.capture_stream = torch.cuda.Stream(device=self.device)
+                    else:
+                        pass
+                    with batch_capture(
+                        backend,
+                        device=self.device,
+                        pool=self.graph_pool,
+                        stream=self.capture_stream,
+                        thread_local_errors=True,
+                        freeze_gc=True,
+                    ) as single_batch:
+                        self.graph_pool = single_batch.pool
+                        for _ in range(WARMUP_ITERATIONS):
+                            body()
+                        for index, layer in enumerate(graph_cache.layers):
+                            layer.keys = buffers.input_key_values[2 * index]
+                            layer.values = buffers.input_key_values[2 * index + 1]
+                        if not single_batch.reclaim_memory:
+                            single_batch.flush_allocator()
+                        else:
+                            pass
+                        with single_batch.capture() as graph:
+                            body()
         except Exception:
             logger.warning(
                 f"FireRedTTS3 vocoder CUDA graph capture failed for "

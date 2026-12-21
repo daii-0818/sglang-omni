@@ -15,13 +15,20 @@ from dataclasses import dataclass
 import torch
 
 from sglang_omni.models.moss_tts.audio_tokenizer import MossAudioTokenizerVocoder
+from sglang_omni.platforms import current_platform
+from sglang_omni.platforms.device_graph import (
+    DeviceGraphBatchCapture,
+    DeviceGraphPool,
+    ReplayableGraph,
+    batch_capture,
+)
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class CapturedVocoderGraph:
-    graph: torch.cuda.CUDAGraph
+    graph: ReplayableGraph
     static_codes: torch.Tensor
     static_lengths: torch.Tensor
     static_state_slot_ids: torch.Tensor
@@ -70,7 +77,7 @@ class MossVocoderCudaGraphRunner:
             {int(size) for size in frame_sizes if int(size) > 0}
         )  # noqa: leading-underscore  # private backing for a read-only configuration property
         self.graphs: dict[tuple[int, int], CapturedVocoderGraph] = {}
-        self.pool: tuple[int, int] | None = None
+        self.pool: DeviceGraphPool | None = None
         self.sealed: bool = False
 
         if self.real_state_capacity <= 0:
@@ -141,7 +148,14 @@ class MossVocoderCudaGraphRunner:
         )
 
     @torch.no_grad()
-    def capture(self, batch_size: int, frame_size: int) -> None:
+    def capture(
+        self,
+        batch_size: int,
+        frame_size: int,
+        *,
+        capture_batch: DeviceGraphBatchCapture | None = None,
+        flush_allocator: bool = True,
+    ) -> None:
         device = self.device
         codes = torch.zeros(
             self.num_quantizers,
@@ -156,9 +170,7 @@ class MossVocoderCudaGraphRunner:
 
         # Note (Zhang Yiyang): Warm up outside capture so lazy workspaces and the
         # first decoder cache initialization do not become capture failures.
-        stream = torch.cuda.Stream(device=device)
-        stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(stream):
+        if capture_batch is not None:
             for _ in range(self.warmup_iters):
                 self.codec.decode_streaming_tensors(
                     codes,
@@ -166,26 +178,57 @@ class MossVocoderCudaGraphRunner:
                     state_slot_ids,
                     valid_rows,
                 )
-        torch.cuda.current_stream(device).wait_stream(stream)
-        torch.cuda.synchronize(device)
-        self.codec.reset_decoder_state_slots(state_slot_ids)
-
-        if self.pool is None:
-            self.pool = torch.cuda.graph_pool_handle()
+            self.codec.reset_decoder_state_slots(state_slot_ids)
+            if flush_allocator and not capture_batch.reclaim_memory:
+                capture_batch.flush_allocator()
+            else:
+                pass
+            with capture_batch.capture() as graph:
+                static_audio, static_audio_lengths = (
+                    self.codec.decode_streaming_tensors(
+                        codes,
+                        lengths,
+                        state_slot_ids,
+                        valid_rows,
+                    )
+                )
         else:
-            pass
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(
-            graph,
-            pool=self.pool,
-            capture_error_mode="thread_local",
-        ):
-            static_audio, static_audio_lengths = self.codec.decode_streaming_tensors(
-                codes,
-                lengths,
-                state_slot_ids,
-                valid_rows,
-            )
+            backend = current_platform.get_device_graph_backend(device)
+            if backend is None:
+                raise RuntimeError(
+                    f"no device graph backend available for device {device}"
+                )
+            else:
+                pass
+            with batch_capture(
+                backend,
+                device=device,
+                pool=self.pool,
+                thread_local_errors=True,
+                freeze_gc=True,
+            ) as single_batch:
+                self.pool = single_batch.pool
+                for _ in range(self.warmup_iters):
+                    self.codec.decode_streaming_tensors(
+                        codes,
+                        lengths,
+                        state_slot_ids,
+                        valid_rows,
+                    )
+                self.codec.reset_decoder_state_slots(state_slot_ids)
+                if not single_batch.reclaim_memory:
+                    single_batch.flush_allocator()
+                else:
+                    pass
+                with single_batch.capture() as graph:
+                    static_audio, static_audio_lengths = (
+                        self.codec.decode_streaming_tensors(
+                            codes,
+                            lengths,
+                            state_slot_ids,
+                            valid_rows,
+                        )
+                    )
         self.graphs[(batch_size, frame_size)] = CapturedVocoderGraph(
             graph=graph,
             static_codes=codes,
@@ -239,10 +282,29 @@ class MossVocoderCudaGraphRunner:
             ),
             reverse=True,
         )
-        with torch.cuda.device(self.device):
+        backend = current_platform.get_device_graph_backend(self.device)
+        if backend is None:
+            return []
+        else:
+            pass
+        with batch_capture(
+            backend,
+            device=self.device,
+            pool=self.pool,
+            thread_local_errors=True,
+            freeze_gc=True,
+        ) as capture_batch:
+            self.pool = capture_batch.pool
+            flushed_allocator = False
             for batch_size, frame_size in keys:
                 key = (batch_size, frame_size)
                 enough, free = self.enough_free_vram()
+                if not enough and not capture_batch.reclaim_memory:
+                    capture_batch.flush_allocator()
+                    flushed_allocator = True
+                    enough, free = self.enough_free_vram()
+                else:
+                    pass
                 if not enough:
                     logger.warning(
                         f"MOSS-Audio-Tokenizer vocoder CUDA graphs: free VRAM "
@@ -253,7 +315,13 @@ class MossVocoderCudaGraphRunner:
                 else:
                     pass
                 try:
-                    self.capture(batch_size, frame_size)
+                    self.capture(
+                        batch_size,
+                        frame_size,
+                        capture_batch=capture_batch,
+                        flush_allocator=not flushed_allocator,
+                    )
+                    flushed_allocator = True
                 except Exception:
                     self.graphs.pop(key, None)
                     # Note (Zhang Yiyang): Reset scratch state after a failed

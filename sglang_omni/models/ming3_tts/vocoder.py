@@ -18,6 +18,8 @@ from sglang_omni.models.ming3_tts.checkpoint import (
     load_checkpoint_config,
 )
 from sglang_omni.models.ming3_tts.streaming_vocoder import Ming3StreamingVocoder
+from sglang_omni.platforms import current_platform
+from sglang_omni.platforms.device_graph import ReplayableGraph, batch_capture
 from sglang_omni.proto.request import StagePayload
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
 from sglang_omni.utils.audio_payload import audio_waveform_payload
@@ -29,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(kw_only=True)
 class DecoderGraph:
-    graph: torch.cuda.CUDAGraph
+    graph: ReplayableGraph
     frames: torch.Tensor
     hidden_states: torch.Tensor
 
@@ -57,34 +59,42 @@ class DecoderGraphs:
         else:
             pass
         started = time.perf_counter()
-        memory_pool = torch.cuda.graph_pool_handle()
-        stream = torch.cuda.Stream(device=device)
+        backend = current_platform.get_device_graph_backend(device)
+        if backend is None:
+            return
+        else:
+            pass
         frame_storage = torch.zeros(
             hidden_size * max(frame_counts), device=device, dtype=torch.bfloat16
         )
         hidden_storage = torch.empty_like(frame_storage)
-        with torch.inference_mode():
+        with (
+            torch.inference_mode(),
+            batch_capture(
+                backend,
+                device=device,
+                thread_local_errors=True,
+                freeze_gc=True,
+            ) as capture_batch,
+        ):
+            flushed_allocator = False
             for frame_count in sorted(set(frame_counts), reverse=True):
                 frames = frame_storage.as_strided(
                     (1, frame_count, hidden_size),
                     (hidden_size * frame_count, 1, frame_count),
                 )
-                stream.wait_stream(torch.cuda.current_stream(device))
-                with torch.cuda.stream(stream):
-                    eager_states = transformer(
-                        inputs_embeds=frames, use_cache=False
-                    ).last_hidden_state
-                torch.cuda.current_stream(device).wait_stream(stream)
+                eager_states = transformer(
+                    inputs_embeds=frames, use_cache=False
+                ).last_hidden_state
                 hidden_states = hidden_storage.as_strided(
                     eager_states.shape, eager_states.stride()
                 )
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(
-                    graph,
-                    pool=memory_pool,
-                    stream=stream,
-                    capture_error_mode="thread_local",
-                ):
+                if not flushed_allocator and not capture_batch.reclaim_memory:
+                    capture_batch.flush_allocator()
+                    flushed_allocator = True
+                else:
+                    pass
+                with capture_batch.capture() as graph:
                     hidden_states.copy_(
                         transformer(
                             inputs_embeds=frames, use_cache=False
